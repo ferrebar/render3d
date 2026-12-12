@@ -3,6 +3,10 @@ name = "render3d"
 version = "0.1.0"
 ferron = ">=0.11.0-alpha.5"
 license = "MIT"
+description = "Render instanced meshes and shadow maps in Vulkan from Ferron."
+repository = "https://github.com/ferrebar/render3d"
+keywords = ["graphics", "vulkan", "rendering"]
+include = ["src", "shaders", "README.md", "LICENSE"]
 
 [dependencies]
-vulkan = { path = "../../libs/vulkan" }
+vulkan = { package = "ferron-lang/vulkan", version = "^0.2.2" }

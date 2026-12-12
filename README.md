@@ -1,5 +1,7 @@
 # render3d
 
+[ferrebar/render3d](https://pkg.ferron-lang.dev/@ferrebar/render3d) · `anvil add ferrebar/render3d`
+
 Opaque, instanced 3D rendering for Ferron on Vulkan. Your code supplies
 a mesh, a list of model transforms and materials, two cameras and a
 destination. Two indexed draws render the shadow map and the final image.
@@ -12,8 +14,7 @@ The [example](examples/island/src/main.fer) builds a small island from
 2,847 instances of one cube. The [scene](examples/island/src/harbor.fer)
 includes a light tower, cottage, a sailboat, firs, birds and tiled water.
 
-Use Ferron 0.11.0-alpha.5 with `../../libs/vulkan`, `../../libs/glfw`
-and `../vkx` in the Ferrebar workspace, system GLFW and a Vulkan driver.
+Use Ferron 0.11.0-alpha.5 or newer, system GLFW and a Vulkan driver.
 The renderer itself only depends on the Vulkan binding. The SPIR-V files
 are included.
 
@@ -114,5 +115,4 @@ For a HUD, call `renderer.open_color_pass` with the same arguments as
 draws the mesh batch. After success, record the overlay into the same command
 buffer, then call `cmd.end_render_pass()` exactly once, including on overlay
 failure. The usual `renderer.record` closes the pass itself. Prepare any UI
-uploads and offscreen layers before opening the pass. The Chimes sample uses
-this path with the `ui_vk` painter and the game's own slot fences.
+uploads and offscreen layers before opening the pass. You can use this path with the `ui_vk` painter and your own slot fences.
