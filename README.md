@@ -75,9 +75,14 @@ cd examples/island
 anvil test pkg.tests
 ```
 
-The library tests cover camera construction, unprojection and picking.
-The island tests require a Vulkan device and no display. They exercise
-custom vertices, invalid indices and depth-tested pixel readback.
+The library tests cover camera construction, projection round trips,
+clipping, tangent hits, transformed cubes and picking ties. The island
+tests need a Vulkan device without a display. They cover custom vertices,
+invalid sizes and indices, recovery from instance overflow, and pixels
+after depth testing, emission and an empty frame. To test shadows,
+a wall and a floating cube are rendered with two opposite light angles,
+then the cube is removed. The same six wall locations are compared across
+all three readbacks, away from rasterization edges.
 
 ## Instance benchmark
 

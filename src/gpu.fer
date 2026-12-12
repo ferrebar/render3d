@@ -141,6 +141,10 @@ struct Layer {
 }
 
 fn layer(device: Device, width: Int, height: Int, depth: Bool) -> Result[Layer, VulkanError] {
+  let limit = device.physical_device().properties().max_image_dimension_2d
+  if width <= 0 || height <= 0 || width > limit || height > limit {
+    return Err(VulkanError.Missing("image extent {width}x{height} within 1..={limit}"))
+  }
   let format = if depth {
     DEPTH
   } else {

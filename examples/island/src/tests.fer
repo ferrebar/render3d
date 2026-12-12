@@ -1,7 +1,8 @@
 use std.geom.{Mat4, Vec3}
+use std.image.{Pixel, Rgb}
 use std.test.TestContext
 use render3d.{Camera, Instance, Material, Mesh, Renderer, Stream, Surface}
-use vkx.device.open_offscreen
+use vkx.device.{Offscreen, open_offscreen}
 use vulkan.capture.{CAPTURE_FORMAT, Capture}
 use vulkan.command.CommandPool
 use vulkan.device.Submit
@@ -65,4 +66,119 @@ fn depth(context: TestContext) -> Unit {
   let back = image.get(32, 59).expect_some("far")
   expect.equal(back.g > 0u8 && back.r == 0u8, true)
   expect.equal(image.get(0, 0).expect_some("sky").b, 255u8)
+}
+
+// An orthographic camera sees a thin gray wall face-on. Its front face
+// is at z = 0. The floating cube at z = 1 casts a shadow at x = -1 or +1
+// under lights at 45 degrees on opposite sides. No pixel lies on an edge.
+fn picture(gpu: Offscreen, renderer: Renderer, mesh: Mesh, instances: List[Instance], light_x: f64) -> Rgb {
+  let origin = Vec3.new(0.0, 0.0, 0.0)
+  let camera = Camera.orthographic(Vec3.new(0.0, 0.0, 5.0), origin, 4.0, 4.0, 0.1, 10.0).expect_some("camera")
+  let sun = Camera.orthographic(Vec3.new(light_x, 0.0, 4.0), origin, 5.0, 5.0, 0.1, 12.0).expect_some("sun")
+  let shot = Capture.new(gpu.device, 128, 128).expect_ok("image")
+  let surface = Surface.new(gpu.device, renderer.pass, shot.view(), 128, 128).expect_ok("surface")
+  let stream = Stream.new(gpu.device, instances.len().max(1)).expect_ok("stream")
+  let pool = CommandPool.new(gpu.device, gpu.family, 0u32).expect_ok("pool")
+  let cmd = pool.allocate().expect_ok("commands")
+  cmd.begin(0u32).expect_ok("begin")
+  renderer.record(cmd, surface, mesh, stream, instances, camera, sun, Vec3.new(0.0, 0.0, 1.0)).expect_ok("draw")
+  shot.record_copy(cmd)
+  cmd.end().expect_ok("end")
+  let done = Fence.new(gpu.device, false).expect_ok("fence")
+  gpu.device.queue(gpu.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+  done.wait().expect_ok("complete")
+  return shot.pixels().expect_ok("readback")
+}
+
+fn wall() -> Instance {
+  let model = Mat4.translation(Vec3.new(0.0, 0.0, -0.1)) * Mat4.scaling(Vec3.new(3.8, 3.8, 0.2))
+  return Instance { model: model, material: Material.matte(Vec3.new(0.4, 0.4, 0.4)) }
+}
+
+#[test("moving the sun flips a cast shadow and removing the caster restores lighting")]
+fn shadows(context: TestContext) -> Unit {
+  let gpu = open_offscreen("shadows").expect_ok("device")
+  let renderer = Renderer.new(gpu.device, CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal, 256).expect_ok("renderer")
+  let mesh = Mesh.cube(gpu.device).expect_ok("cube")
+  let model = Mat4.translation(Vec3.new(0.0, 0.0, 1.0)) * Mat4.scaling(Vec3.new(0.55, 0.55, 0.55))
+  let caster = Instance { model: model, material: Material.matte(Vec3.new(1.0, 0.0, 0.0)) }
+  let left = picture(gpu, renderer, mesh, [wall(), caster], 4.0)
+  let right = picture(gpu, renderer, mesh, [wall(), caster], -4.0)
+  let clear = picture(gpu, renderer, mesh, [wall()], -4.0)
+  for y in [61, 64, 67] {
+    for x in [32, 96] {
+      let a = Int.from(left.get(x, y).expect_some("left frame").r)
+      let b = Int.from(right.get(x, y).expect_some("right frame").r)
+      let c = Int.from(clear.get(x, y).expect_some("without caster").r)
+      let shaded = if x == 32 {
+        a
+      } else {
+        b
+      }
+      let lit = if x == 32 {
+        b
+      } else {
+        a
+      }
+      expect.equal(shaded > 30 && shaded + 45 < lit, true)
+      expect.equal((lit - c).abs() <= 2, true)
+    }
+  }
+}
+
+#[test("emission brightens a surface and an empty frame clears previous geometry")]
+fn emission(context: TestContext) -> Unit {
+  let gpu = open_offscreen("emission").expect_ok("device")
+  let renderer = Renderer.new(gpu.device, CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal, 128).expect_ok("renderer")
+  let mesh = Mesh.cube(gpu.device).expect_ok("cube")
+  var surface = wall()
+  let matte = picture(gpu, renderer, mesh, [surface], 4.0)
+  surface.material.emission = 1.0
+  let bright = picture(gpu, renderer, mesh, [surface], 4.0)
+  let before = matte.get(64, 64).expect_some("matte")
+  let after = bright.get(64, 64).expect_some("emissive")
+  expect.equal(after.r > before.r && after.g > before.g && after.b > before.b, true)
+  let empty = picture(gpu, renderer, mesh, [], 4.0)
+  expect.equal(empty.get(64, 64), Some(Pixel.rgb(0u8, 0u8, 255u8)))
+}
+
+#[test("reject invalid image sizes, incomplete geometry and stream capacities")]
+fn sizes(context: TestContext) -> Unit {
+  let gpu = open_offscreen("limits").expect_ok("device")
+  let max_size = gpu.device.physical_device().properties().max_image_dimension_2d
+  let layout = VkImageLayout.TransferSrcOptimal
+  for size in [0, -1, max_size + 1] {
+    expect.equal(Renderer.new(gpu.device, CAPTURE_FORMAT, layout, size).is_err(), true)
+  }
+  let shot = Capture.new(gpu.device, 16, 16).expect_ok("image")
+  let renderer = Renderer.new(gpu.device, CAPTURE_FORMAT, layout, 32).expect_ok("renderer")
+  for (width, height) in [(0, 16), (16, -1), (max_size + 1, 16)] {
+    expect.equal(Surface.new(gpu.device, renderer.pass, shot.view(), width, height).is_err(), true)
+  }
+  for capacity in [-1, 0, 2147483648] {
+    expect.equal(Stream.new(gpu.device, capacity).is_err(), true)
+  }
+  expect.equal(Mesh.new(gpu.device, [], []).is_err(), true)
+  expect.equal(Mesh.new(gpu.device, [0.0f32], [0u32, 0u32, 0u32]).is_err(), true)
+  let vertex = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+  expect.equal(Mesh.new(gpu.device, vertex, [0u32, 0u32]).is_err(), true)
+}
+
+#[test("stream overflow is recoverable before recording any draw")]
+fn overflow(context: TestContext) -> Unit {
+  let gpu = open_offscreen("overflow").expect_ok("device")
+  let shot = Capture.new(gpu.device, 16, 16).expect_ok("image")
+  let renderer = Renderer.new(gpu.device, CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal, 32).expect_ok("renderer")
+  let surface = Surface.new(gpu.device, renderer.pass, shot.view(), 16, 16).expect_ok("surface")
+  let mesh = Mesh.cube(gpu.device).expect_ok("cube")
+  let stream = Stream.new(gpu.device, 1).expect_ok("one instance")
+  let pool = CommandPool.new(gpu.device, gpu.family, 0u32).expect_ok("pool")
+  let cmd = pool.allocate().expect_ok("commands")
+  let sky = Vec3.new(0.0, 0.0, 0.0)
+  let camera = Camera.orthographic(Vec3.new(0.0, 0.0, 3.0), sky, 2.0, 2.0, 0.1, 10.0).expect_some("camera")
+  cmd.begin(0u32).expect_ok("begin")
+  let rejected = renderer.record(cmd, surface, mesh, stream, [wall(), wall()], camera, camera, sky)
+  expect.equal(rejected.is_err(), true)
+  renderer.record(cmd, surface, mesh, stream, [wall()], camera, camera, sky).expect_ok("retry")
+  cmd.end().expect_ok("end")
 }
