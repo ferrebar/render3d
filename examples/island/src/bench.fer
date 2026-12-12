@@ -1,0 +1,67 @@
+// Controlled workload with every transform changing each frame.
+use std.env.Env
+use std.geom.{Mat4, Vec3}
+use render3d.{Instance, Material}
+
+pub fn field(count: Int) -> List[Instance] {
+  let columns = count.to_f64().sqrt().ceil().try_to_int().expect_ok("side")
+  let step = 10.0 / columns.to_f64()
+  var instances: List[Instance] = []
+  for i in 0..count {
+    let x = (i % columns).to_f64() * step - 5.0
+    let z = (i / columns).to_f64() * step - 5.0
+    let scale = Mat4.scaling(Vec3.new(step * 0.9, 1.0, step * 0.9))
+    let pose = Mat4.translation(Vec3.new(x, 0.0, z)) * scale
+    let color = Vec3.new(0.08 + (0.5 + 0.5 * x.sin()) * 0.61, 0.52, 0.44 + 0.2 * z.sin())
+    instances.push(Instance { model: pose, material: Material.matte(color) })
+  }
+  return instances
+}
+
+pub fn wave(objects: mut List[Instance], frame: Int) -> Unit {
+  let time = frame.to_f64() * 0.04
+  for i in 0..objects.len() {
+    let p = objects[i].model.c3
+    objects[i].model.c3.y = 1.5 + (p.x * 0.86 + time).sin() * (p.z * 0.85 + time * 0.8).cos()
+  }
+}
+
+pub struct Samples {
+  frame: List[Int],
+  update: List[Int],
+  acquire: List[Int],
+  record: List[Int],
+  present: List[Int],
+}
+
+impl Samples {
+  pub fn new() -> Samples {
+    return Samples { frame: [], update: [], acquire: [], record: [], present: [] }
+  }
+  pub fn add(mut self, a: Int, b: Int, c: Int, d: Int) -> Unit {
+    self.update.push(a)
+    self.acquire.push(b - a)
+    self.record.push(c - b)
+    self.present.push(d - c)
+    self.frame.push(d)
+  }
+  pub fn report(self, env: Env) -> Unit {
+    if !self.frame.is_empty() {
+      env.console.print("{self.frame.len()} samples, median / p95 / p99 in microseconds")
+      summary(env, "frame", self.frame)
+      summary(env, "input + simulation", self.update)
+      summary(env, "wait + acquire", self.acquire)
+      summary(env, "upload + record", self.record)
+      summary(env, "submit + present", self.present)
+    }
+  }
+}
+
+fn summary(env: Env, name: String, times: List[Int]) -> Unit {
+  let sorted = times.sorted()
+  let n = sorted.len()
+  let median = sorted[(n - 1) / 2] / 1000
+  let p95 = sorted[(n * 95 - 1) / 100] / 1000
+  let p99 = sorted[(n * 99 - 1) / 100] / 1000
+  env.console.print("{name} {median} / {p95} / {p99}")
+}

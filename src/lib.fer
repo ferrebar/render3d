@@ -1,0 +1,3 @@
+// Vulkan rendering with game-owned meshes, cameras and instances.
+pub use pkg.scene.{Camera, Instance, Material, Ray}
+pub use pkg.gpu.{Mesh, Renderer, Surface, Stream}

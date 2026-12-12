@@ -1,0 +1,68 @@
+use std.geom.{Mat4, Vec3}
+use std.test.TestContext
+use render3d.{Camera, Instance, Material, Mesh, Renderer, Stream, Surface}
+use vkx.device.open_offscreen
+use vulkan.capture.{CAPTURE_FORMAT, Capture}
+use vulkan.command.CommandPool
+use vulkan.device.Submit
+use vulkan.sync.Fence
+use vulkan.sys.vulkan_core.VkImageLayout
+
+#[test("a custom mesh rejects out-of-range indices before submitting")]
+fn indices(context: TestContext) -> Unit {
+  let gpu = open_offscreen("indices").expect_ok("headless device")
+  let bad = Mesh.new(gpu.device, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32], [0u32, 1u32, 2u32])
+  expect.equal(bad.is_err(), true)
+}
+
+#[test("overlapping instances retain the nearer triangle even when drawn first")]
+fn depth(context: TestContext) -> Unit {
+  let gpu = open_offscreen("depth").expect_ok("headless device")
+  let vertices = [
+    -1.0f32,
+    -1.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    1.0f32,
+    -1.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    0.0f32,
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    1.0f32,
+  ]
+  let mesh = Mesh.new(gpu.device, vertices, [0u32, 1u32, 2u32]).expect_ok("triangle")
+  let red = Material.matte(Vec3.new(1.0, 0.0, 0.0))
+  let green = Material.matte(Vec3.new(0.0, 1.0, 0.0))
+  let small = Mat4.translation(Vec3.new(0.0, 0.0, 0.5)) * Mat4.scaling(Vec3.new(0.5, 0.5, 1.0))
+  let items = [Instance { model: small, material: red }, Instance { model: Mat4.IDENTITY, material: green }]
+  let sky = Vec3.new(0.0, 0.0, 1.0)
+  let origin = Vec3.new(0.0, 0.0, 0.0)
+  let camera = Camera.orthographic(Vec3.new(0.0, 0.0, 3.0), origin, 2.0, 2.0, 0.1, 10.0).expect_some("camera")
+  let shot = Capture.new(gpu.device, 64, 64).expect_ok("image")
+  let renderer = Renderer.new(gpu.device, CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal, 64).expect_ok("renderer")
+  let surface = Surface.new(gpu.device, renderer.pass, shot.view(), 64, 64).expect_ok("depth")
+  let stream = Stream.new(gpu.device, items.len()).expect_ok("stream")
+  let pool = CommandPool.new(gpu.device, gpu.family, 0u32).expect_ok("pool")
+  let cmd = pool.allocate().expect_ok("command")
+  cmd.begin(0u32).expect_ok("begin")
+  renderer.record(cmd, surface, mesh, stream, items, camera, camera, sky).expect_ok("draw")
+  shot.record_copy(cmd)
+  cmd.end().expect_ok("end")
+  let done = Fence.new(gpu.device, false).expect_ok("fence")
+  gpu.device.queue(gpu.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+  done.wait().expect_ok("complete")
+  let image = shot.pixels().expect_ok("pixels")
+  let center = image.get(32, 32).expect_some("center")
+  expect.equal(center.r > 0u8 && center.g == 0u8, true)
+  let back = image.get(32, 59).expect_some("far")
+  expect.equal(back.g > 0u8 && back.r == 0u8, true)
+  expect.equal(image.get(0, 0).expect_some("sky").b, 255u8)
+}

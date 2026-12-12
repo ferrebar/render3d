@@ -1,0 +1,37 @@
+use std.geom.{Mat4, Quat, Vec3}
+use std.test.TestContext
+use pkg.scene.{Camera, Instance, Material}
+
+const EYE: Vec3 = Vec3.new(0.0, 0.0, 5.0)
+const ORIGIN: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+
+#[test("invalid frustums and undefined look directions are rejected")]
+fn frustum(context: TestContext) -> Unit {
+  expect.equal(Camera.perspective(EYE, EYE, 1.0, 1.0, 0.1, 30.0).is_none(), true)
+  expect.equal(Camera.perspective(EYE, ORIGIN, 1.0, 1.0, 2.0, 1.0).is_none(), true)
+  expect.equal(Camera.orthographic(EYE, ORIGIN, 0.0, 1.0, 0.1, 10.0).is_none(), true)
+}
+
+#[test("orthographic picking uses top-left origin and clips at the far plane")]
+fn unproject(context: TestContext) -> Unit {
+  let camera = Camera.orthographic(EYE, ORIGIN, 8.0, 4.0, 1.0, 6.0).expect_some("camera")
+  let ray = camera.ray(0.25, 0.25).expect_some("ray")
+  let position = Vec3.new(-2.0, 1.0, 0.0)
+  expect.equal(ray.cube(Mat4.translation(position)).is_some(), true)
+  expect.equal(ray.cube(Mat4.IDENTITY), None)
+  expect.equal(ray.cube(Mat4.translation(Vec3.new(-2.0, 1.0, -2.0))), None)
+}
+
+#[test("perspective picking returns the nearest cube with scale and rotation")]
+fn pick(context: TestContext) -> Unit {
+  let camera = Camera.perspective(EYE, ORIGIN, 1.0, 1.0, 0.1, 10.0).expect_some("camera")
+  let ray = camera.ray(0.5, 0.5).expect_some("ray")
+  let rotation = Quat.from_axis_angle(Vec3.new(0.0, 1.0, 0.0), 0.72).expect_some("axis").to_mat4()
+  let model = Mat4.translation(Vec3.new(0.0, 0.0, 2.0)) * rotation * Mat4.scaling(Vec3.new(1.0, 0.5, 0.25))
+  let material = Material.matte(ORIGIN)
+  let distant = Instance { model: Mat4.IDENTITY, material: material }
+  let close = Instance { model: model, material: material }
+  expect.equal(ray.pick([distant, close]), Some(1))
+  expect.equal(ray.pick([close, distant]), Some(0))
+  expect.equal(ray.cube(Mat4.scaling(ORIGIN)), None)
+}

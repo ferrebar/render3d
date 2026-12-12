@@ -1,0 +1,353 @@
+use std.bytes.Bytes
+use std.geom.{Mat4, Vec3}
+use pkg.scene.{Camera, Instance}
+use vulkan.command.{ClearValue, CommandBuffer}
+use vulkan.descriptor.{DescriptorBinding, DescriptorPool, DescriptorSet, DescriptorSetLayout, PoolSize}
+use vulkan.device.Device
+use vulkan.error.VulkanError
+use vulkan.image.{Image, ImageView, Sampler}
+use vulkan.memory.{Buffer, DeviceMemory, Mapped}
+use vulkan.pipeline.{
+  Attachment,
+  Framebuffer,
+  GraphicsPipelineInfo,
+  Pipeline,
+  PipelineLayout,
+  PushConstantRange,
+  RenderPass,
+  ShaderModule,
+  VertexAttribute,
+  VertexBinding
+}
+use vulkan.util.Id
+use vulkan.sys.vulkan_core.{
+  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+  VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+  VK_IMAGE_USAGE_SAMPLED_BIT,
+  VK_IMAGE_ASPECT_COLOR_BIT,
+  VK_IMAGE_ASPECT_DEPTH_BIT,
+  VK_SHADER_STAGE_VERTEX_BIT,
+  VK_SHADER_STAGE_FRAGMENT_BIT,
+  VkFormat,
+  VkIndexType,
+  VkDescriptorType,
+  VkImageLayout
+}
+
+#[embed("../shaders/solid.vert.spv")]
+const SOLID_V: Bytes
+#[embed("../shaders/solid.frag.spv")]
+const SOLID_F: Bytes
+#[embed("../shaders/depth.vert.spv")]
+const DEPTH_V: Bytes
+#[embed("../shaders/depth.frag.spv")]
+const DEPTH_F: Bytes
+const HOST: u32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+const STRIDE: Int = 80
+const DEPTH: VkFormat = VkFormat.D32Sfloat
+
+/// Indexed triangle mesh with a position and normal per vertex.
+pub struct Mesh {
+  vertices: Buffer,
+  vertex_memory: DeviceMemory,
+  indices: Buffer,
+  index_memory: DeviceMemory,
+  count: Int,
+}
+
+impl Mesh {
+  /// Upload interleaved xyz and normal xyz, plus three indices per triangle.
+  pub fn new(device: Device, vertices: List[f32], indices: List[u32]) -> Result[Mesh, VulkanError] {
+    if vertices.is_empty() || vertices.len() % 6 != 0 || indices.is_empty() || indices.len() % 3 != 0 {
+      return Err(VulkanError.Missing("complete vertices and triangles"))
+    }
+    for index in indices {
+      if Int.from(index) >= vertices.len() / 6 {
+        return Err(VulkanError.Missing("vertex at index {index}"))
+      }
+    }
+    let vb = Buffer.new(device, vertices.len() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)?
+    let vm = DeviceMemory.for_buffer(device, vb, HOST)?
+    vm.map()?.copy_from(0, vertices)
+    vm.unmap()
+    let ib = Buffer.new(device, indices.len() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT)?
+    let im = DeviceMemory.for_buffer(device, ib, HOST)?
+    im.map()?.copy_from(0, indices)
+    im.unmap()
+    return Ok(
+      Mesh {
+        vertices: move vb,
+        vertex_memory: move vm,
+        indices: move ib,
+        index_memory: move im,
+        count: indices.len()
+      }
+    )
+  }
+
+  /// A unit cube centered at the origin with flat face normals.
+  pub fn cube(device: Device) -> Result[Mesh, VulkanError] {
+    let x = Vec3.new(1.0, 0.0, 0.0)
+    let y = Vec3.new(0.0, 1.0, 0.0)
+    let z = Vec3.new(0.0, 0.0, 1.0)
+    var data: List[f32] = []
+    var indices: List[u32] = []
+    for (normal, right) in [(x, y), (-x, y), (y, z), (-y, z), (z, x), (-z, x)] {
+      let up = normal.cross(right)
+      let first = (data.len() / 6).try_to_u32().expect_ok("cube index")
+      for p in [normal - right - up, normal + right - up, normal + right + up, normal - right + up] {
+        for value in [p.x * 0.5, p.y * 0.5, p.z * 0.5, normal.x, normal.y, normal.z] {
+          data.push(value.to_f32())
+        }
+      }
+      for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] {
+        indices.push(first + i)
+      }
+    }
+    return Mesh.new(device, data, indices)
+  }
+}
+
+/// Mapped per-instance transforms and materials. Allocate one per frame slot.
+pub struct Stream {
+  mapped: Mapped,
+  buffer: Buffer,
+  memory: DeviceMemory,
+  capacity: Int,
+}
+
+impl Stream {
+  /// Reserve space once. Reuse only when the owning frame fence is signaled.
+  pub fn new(device: Device, capacity: Int) -> Result[Stream, VulkanError] {
+    if capacity <= 0 || capacity > 2147483647 {
+      return Err(VulkanError.Missing("valid instance capacity"))
+    }
+    let buffer = Buffer.new(device, capacity * STRIDE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)?
+    let memory = DeviceMemory.for_buffer(device, buffer, HOST)?
+    let mapped = memory.map()?
+    return Ok(Stream { mapped: move mapped, buffer: move buffer, memory: move memory, capacity: capacity })
+  }
+}
+
+struct Layer {
+  view: ImageView,
+  image: Image,
+  memory: DeviceMemory,
+}
+
+fn layer(device: Device, width: Int, height: Int, depth: Bool) -> Result[Layer, VulkanError] {
+  let format = if depth {
+    DEPTH
+  } else {
+    VkFormat.R32Sfloat
+  }
+  let aspect = if depth {
+    VK_IMAGE_ASPECT_DEPTH_BIT
+  } else {
+    VK_IMAGE_ASPECT_COLOR_BIT
+  }
+  let usage = if depth {
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+  } else {
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+  }
+  let image = Image.new(device, format, width, height, usage)?
+  let memory = DeviceMemory.for_image(device, image, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+  let view = ImageView.new(device, image.id(), format, aspect)?
+  return Ok(Layer { view: move view, image: move image, memory: move memory })
+}
+
+/// A color framebuffer with an owned, matching depth attachment.
+pub struct Surface {
+  framebuffer: Framebuffer,
+  depth: Layer,
+}
+
+impl Surface {
+  /// The render pass and color view must outlive this surface.
+  pub fn new(device: Device, pass: RenderPass, color: Id[ImageView], width: Int, height: Int) -> Result[Surface, VulkanError] {
+    let depth = layer(device, width, height, true)?
+    let framebuffer = Framebuffer.new(device, pass, [color, depth.view.id()], width, height)?
+    return Ok(Surface { framebuffer: move framebuffer, depth: move depth })
+  }
+}
+
+fn pipeline(device: Device, pass: RenderPass, layout: PipelineLayout, shadow: Bool) -> Result[Pipeline, VulkanError] {
+  let vertex = ShaderModule.new(device, if shadow {
+    DEPTH_V
+  } else {
+    SOLID_V
+  })?
+  let fragment = ShaderModule.new(device, if shadow {
+    DEPTH_F
+  } else {
+    SOLID_F
+  })?
+  let xyz = VkFormat.R32G32B32Sfloat
+  var info = GraphicsPipelineInfo.new(vertex.id(), fragment.id(), layout.id(), pass.id())
+  info.depth_write = true
+  info.depth_test = true
+  info.bindings = [
+    VertexBinding { binding: 0, stride: 24, per_instance: false },
+    VertexBinding { binding: 1, stride: STRIDE, per_instance: true },
+  ]
+  info.attributes = [VertexAttribute { binding: 0, location: 0, format: xyz, offset: 0 }]
+  if !shadow {
+    info.attributes.push(VertexAttribute { binding: 0, location: 1, format: xyz, offset: 12 })
+  }
+  let columns = if shadow {
+    4
+  } else {
+    5
+  }
+  for i in 0..columns {
+    info.attributes.push(
+      VertexAttribute { binding: 1, location: i + 2, format: VkFormat.R32G32B32A32Sfloat, offset: i * 16 }
+    )
+  }
+  return Pipeline.new(device, info)
+}
+
+/// Opaque two-pass renderer. One directional shadow map shared in queue order.
+pub struct Renderer {
+  solid: Pipeline,
+  depth: Pipeline,
+  layout: PipelineLayout,
+  set: DescriptorSet,
+  pool: DescriptorPool,
+  bindings: DescriptorSetLayout,
+  sampler: Sampler,
+  map: Surface,
+  distances: Layer,
+  light_pass: RenderPass,
+  pub pass: RenderPass,
+}
+
+fn matrix(out: mut List[f32], m: Mat4) -> Unit {
+  for col in [m.c0, m.c1, m.c2, m.c3] {
+    out.push(col.x.to_f32())
+    out.push(col.y.to_f32())
+    out.push(col.z.to_f32())
+    out.push(col.w.to_f32())
+  }
+}
+
+impl Renderer {
+  /// Match the color attachment to the destination view. The shadow map is square.
+  pub fn new(device: Device, format: VkFormat, final_layout: VkImageLayout, resolution: Int) -> Result[Renderer, VulkanError] {
+    if resolution <= 0 {
+      return Err(VulkanError.Missing("positive shadow map resolution"))
+    }
+    let pass = RenderPass.new(device, [Attachment.color(format, final_layout), Attachment.depth(DEPTH)])?
+    let sampled = VkImageLayout.ShaderReadOnlyOptimal
+    let light_pass = RenderPass.new(device, [Attachment.color(VkFormat.R32Sfloat, sampled), Attachment.depth(DEPTH)])?
+    let distances = layer(device, resolution, resolution, false)?
+    let map = Surface.new(device, light_pass, distances.view.id(), resolution, resolution)?
+    let sampler = Sampler.linear(device)?
+    let kind = VkDescriptorType.CombinedImageSampler
+    let bindings = DescriptorSetLayout.new(
+      device,
+      [DescriptorBinding { binding: 0, count: 1, kind: kind, stages: VK_SHADER_STAGE_FRAGMENT_BIT }]
+    )?
+    let pool = DescriptorPool.new(device, 1, [PoolSize { kind: kind, count: 1 }])?
+    let set = pool.allocate(bindings.id())?
+    set.write_image(0, distances.view, sampler, sampled)
+    let layout = PipelineLayout.new(
+      device,
+      [bindings.id()],
+      [PushConstantRange { offset: 0, size: 128, stages: VK_SHADER_STAGE_VERTEX_BIT }]
+    )?
+    let solid = pipeline(device, pass, layout, false)?
+    let depth = pipeline(device, light_pass, layout, true)?
+    return Ok(
+      Renderer {
+        solid: move solid,
+        depth: move depth,
+        layout: move layout,
+        set: set,
+        pool: move pool,
+        bindings: move bindings,
+        sampler: move sampler,
+        map: move map,
+        distances: move distances,
+        light_pass: move light_pass,
+        pass: move pass
+      }
+    )
+  }
+
+  /// Upload and draw one mesh batch into both passes. The sunlight camera
+  /// must be orthographic. The stream stays in use until GPU completion.
+  pub fn record(
+    self,
+    cmd: CommandBuffer,
+    surface: Surface,
+    mesh: Mesh,
+    stream: Stream,
+    instances: List[Instance],
+    camera: Camera,
+    sun: Camera,
+    sky: Vec3
+  ) -> Result[Unit, VulkanError] {
+    if instances.len() > stream.capacity {
+      return Err(VulkanError.Missing("instance stream capacity for {instances.len()} objects"))
+    }
+    for i in 0..instances.len() {
+      let object = instances[i]
+      let offset = i * STRIDE
+      stream.mapped.copy_from(offset, object.model)
+      stream.mapped.copy_from(offset + 64, object.material.albedo.to_vec4(object.material.emission))
+    }
+    cmd.bind_vertex_buffer(0, mesh.vertices, 0)
+    cmd.bind_vertex_buffer(1, stream.buffer, 0)
+    cmd.bind_index_buffer(mesh.indices, 0, VkIndexType.Uint32)
+    var constants: List[f32] = []
+    matrix(mut constants, sun.clip)
+    cmd.push_constants(self.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, constants)
+    draw(
+      cmd,
+      self.light_pass,
+      self.map.framebuffer,
+      self.depth,
+      mesh.count,
+      instances.len(),
+      Vec3.new(1.0, 1.0, 1.0)
+    )
+    constants.clear()
+    matrix(mut constants, camera.clip)
+    matrix(mut constants, sun.clip)
+    cmd.push_constants(self.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, constants)
+    cmd.bind_descriptor_set(self.layout, 0, self.set)
+    draw(cmd, self.pass, surface.framebuffer, self.solid, mesh.count, instances.len(), sky)
+    return Ok(Unit)
+  }
+}
+
+fn draw(
+  cmd: CommandBuffer,
+  pass: RenderPass,
+  frame: Framebuffer,
+  pipeline: Pipeline,
+  indices: Int,
+  count: Int,
+  clear: Vec3
+) -> Unit {
+  cmd.begin_render_pass(
+    pass,
+    frame,
+    [
+      ClearValue.Color(clear.x.to_f32(), clear.y.to_f32(), clear.z.to_f32(), 1.0f32),
+      ClearValue.DepthStencil(1.0f32, 0),
+    ]
+  )
+  cmd.bind_pipeline(pipeline)
+  cmd.set_viewport(0.0f32, 0.0f32, frame.width().to_f64().to_f32(), frame.height().to_f64().to_f32())
+  cmd.set_scissor(0, 0, frame.width(), frame.height())
+  cmd.draw_indexed(indices, count, 0, 0, 0)
+  cmd.end_render_pass()
+}

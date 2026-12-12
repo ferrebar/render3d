@@ -1,0 +1,10 @@
+[package]
+name = "island"
+version = "0.1.0"
+ferron = ">=0.11.0-alpha.5"
+
+[dependencies]
+render3d = { path = "../.." }
+vulkan = { path = "../../../../libs/vulkan" }
+glfw = { path = "../../../../libs/glfw" }
+vkx = { path = "../../../vkx" }

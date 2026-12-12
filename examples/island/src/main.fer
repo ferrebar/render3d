@@ -1,0 +1,308 @@
+use std.env.Env
+use std.fs.Path
+use std.geom.Vec3
+use std.image.png
+use std.time.{Duration, Instant}
+use glfw.input.{Action, Key, MouseButton}
+use glfw.library.Glfw
+use glfw.window.{Event, Window}
+use pkg.bench.{Samples, field, wave}
+use pkg.harbor.island
+use render3d.{Camera, Instance, Material, Mesh, Renderer, Stream, Surface}
+use vkx.device.{SetupError, open_display, open_offscreen}
+use vkx.frame.{Begin, FRAMES_IN_FLIGHT, Target}
+use vulkan.capture.{CAPTURE_FORMAT, Capture}
+use vulkan.command.CommandPool
+use vulkan.device.Submit
+use vulkan.error.VulkanError
+use vulkan.sync.Fence
+use vulkan.sys.vulkan_core.VkImageLayout
+
+const WIDTH: Int = 1440
+const HEIGHT: Int = 900
+const SKY: Vec3 = Vec3.new(0.62, 0.84, 0.96)
+const USAGE: String = "island [--capture FILE | --frames N | --bench N]"
+
+struct Failure {
+  message: String,
+}
+
+impl Display for Failure {
+  fn to_string(self) -> String {
+    return self.message
+  }
+}
+impl FromError[VulkanError] for Failure {
+  fn from_error(error: VulkanError) -> Failure {
+    return Failure { message: "Vulkan: {error}" }
+  }
+}
+impl FromError[SetupError] for Failure {
+  fn from_error(error: SetupError) -> Failure {
+    return Failure { message: error.to_string() }
+  }
+}
+
+struct Fly {
+  eye: Vec3,
+  yaw: f64,
+  pitch: f64,
+}
+
+impl Fly {
+  fn home() -> Fly {
+    return Fly { eye: Vec3.new(10.2, 11.8, 17.5), yaw: -0.52, pitch: -0.425 }
+  }
+  fn forward(self) -> Vec3 {
+    return Vec3.new(self.yaw.sin() * self.pitch.cos(), self.pitch.sin(), -self.yaw.cos() * self.pitch.cos())
+  }
+  fn view(self, width: Int, height: Int) -> Camera {
+    return Camera.perspective(self.eye, self.eye + self.forward(), 0.555, width.to_f64() / height.to_f64(), 0.1, 180.0).expect_some("camera")
+  }
+}
+
+fn sun() -> Camera {
+  return Camera.orthographic(Vec3.new(-12.0, 18.0, 11.0), Vec3.new(0.0, 1.0, 0.0), 22.0, 22.0, 1.0, 52.0).expect_some("sun")
+}
+
+fn capture(env: Env, path: String) -> Result[Unit, Failure] {
+  let gpu = open_offscreen("Gull Point")?
+  let shot = Capture.new(gpu.device, WIDTH, HEIGHT)?
+  let renderer = Renderer.new(gpu.device, CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal, 2048)?
+  let surface = Surface.new(gpu.device, renderer.pass, shot.view(), WIDTH, HEIGHT)?
+  let objects = island()
+  let mesh = Mesh.cube(gpu.device)?
+  let stream = Stream.new(gpu.device, objects.len())?
+  let pool = CommandPool.new(gpu.device, gpu.family, 0u32)?
+  let cmd = pool.allocate()?
+  cmd.begin(0u32)?
+  renderer.record(cmd, surface, mesh, stream, objects, Fly.home().view(WIDTH, HEIGHT), sun(), SKY)?
+  shot.record_copy(cmd)
+  cmd.end()?
+  let fence = Fence.new(gpu.device, false)?
+  gpu.device.queue(gpu.family, 0).submit(Submit.of(cmd.id()), fence)?
+  fence.wait()?
+  match env.fs.write_bytes(Path.from(path), png.encode_rgb(shot.pixels()?)) {
+    Ok(_) => env.console.print("Wrote {path}, {objects.len()} instances")
+    Err(error) => return Err(Failure { message: "{path}: {error}" })
+  }
+  return Ok(Unit)
+}
+
+fn main(env: Env) -> Result[Unit, Failure] {
+  let args = env.args.values()
+  if args.len() == 2 && args[0] == "--capture" {
+    return capture(env, args[1])
+  }
+  if args.is_empty() {
+    return windowed(env, 0, 0)
+  }
+  if args.len() == 2 {
+    let n = Int.parse(args[1]).unwrap_or(0)
+    if args[0] == "--frames" && n > 0 {
+      return windowed(env, n, 0)
+    }
+    if args[0] == "--bench" && n > 0 && n <= 100000 {
+      return windowed(env, 210, n)
+    }
+  }
+  return Err(Failure { message: USAGE })
+}
+
+struct Sandbox {
+  fly: Fly,
+  drag: Option[Tuple[f64, f64]],
+  selected: Option[Tuple[Int, Material]],
+  items: List[Instance],
+  bench: Bool,
+  frame: Int,
+  last: Instant,
+  samples: Samples,
+}
+
+fn held(window: Window, key: Key) -> f64 {
+  return if window.key(key) == Action.Press {
+    1.0
+  } else {
+    0.0
+  }
+}
+
+impl Sandbox {
+  fn select(mut self, window: Window) -> Unit {
+    let pixels = window.framebuffer_size()
+    let size = window.size()
+    if size.0 <= 0 || size.1 <= 0 || pixels.0 <= 0 || pixels.1 <= 0 {
+      return
+    }
+    match self.selected {
+      Some((i, material)) => self.items[i].material = material
+      None => {
+      }
+    }
+    self.selected = None
+    let cursor = window.cursor_pos()
+    let camera = self.fly.view(pixels.0, pixels.1)
+    let ray = camera.ray(cursor.0 / size.0.to_f64(), cursor.1 / size.1.to_f64()).expect_some("view ray")
+    match ray.pick(self.items) {
+      Some(i) => {
+        self.selected = Some((i, self.items[i].material))
+        self.items[i].material = Material { albedo: Vec3.new(1.0, 0.29, 0.03), emission: 0.95 }
+        window.set_title("Gull Point | block {i} | arrows to move, Page Up / Down to lift")
+      }
+      None => window.set_title("Gull Point")
+    }
+  }
+  fn input(mut self, window: Window, events: List[Event], dt: f64) -> Unit {
+    for event in events {
+      match event {
+        Event.KeyInput(key, _, Action.Press, _) if key == Key.ESCAPE => window.set_should_close(true)
+        Event.KeyInput(key, _, Action.Press, _) if key == Key.R => self.fly = Fly.home()
+        Event.MouseInput(button, Action.Press, _) if button == MouseButton.LEFT => self.select(window)
+        Event.MouseInput(button, Action.Press, _) if button == MouseButton.RIGHT => self.drag = Some(window.cursor_pos())
+        Event.MouseInput(button, Action.Release, _) if button == MouseButton.RIGHT => self.drag = None
+        Event.CursorMoved(x, y) => {
+          match self.drag {
+            Some((px, py)) => {
+              self.fly.yaw += (x - px) * 0.003
+              self.fly.pitch = (self.fly.pitch - (y - py) * 0.003).clamp(-1.53, 1.53)
+              self.drag = Some((x, y))
+            }
+            None => {
+            }
+          }
+        }
+        Event.Scroll(_, dy) => self.fly.eye = self.fly.eye + self.fly.forward() * (dy * 0.7)
+        _ => {
+        }
+      }
+    }
+    let forward = self.fly.forward()
+    let right = Vec3.new(self.fly.yaw.cos(), 0.0, self.fly.yaw.sin())
+    let up = Vec3.new(0.0, 1.0, 0.0)
+    let move_by = forward * (held(window, Key.W) - held(window, Key.S)) + right * (held(window, Key.D) - held(window, Key.A)) + up * (held(window, Key.E) - held(window, Key.Q))
+    self.fly.eye = self.fly.eye + move_by * (dt * 5.8)
+    match self.selected {
+      Some((index, _)) => {
+        self.items[index].model.c3.x += (held(window, Key.RIGHT) - held(window, Key.LEFT)) * dt * 2.0
+        self.items[index].model.c3.z += (held(window, Key.DOWN) - held(window, Key.UP)) * dt * 2.0
+        self.items[index].model.c3.y += (held(window, Key.PAGE_UP) - held(window, Key.PAGE_DOWN)) * dt * 2.0
+      }
+      None => {
+      }
+    }
+  }
+}
+
+fn run(
+  env: Env,
+  window: Window,
+  limit: Int,
+  state: mut Sandbox,
+  target: mut Target,
+  mesh: Mesh,
+  renderer: Renderer,
+  surfaces: List[Surface],
+  streams: List[Stream]
+) -> Result[Unit, VulkanError] {
+  let width = target.swapchain.width()
+  let height = target.swapchain.height()
+  let sunlight = sun()
+  while !window.should_close() && (limit == 0 || state.frame < limit) {
+    let start = env.clock.now()
+    let dt = env.clock.since(state.last).as_seconds_f64().min(0.05)
+    state.last = start
+    state.input(window, window.poll_events(), dt)
+    if window.should_close() {
+      break
+    }
+    if state.bench {
+      wave(mut state.items, state.frame)
+    }
+    let camera = state.fly.view(width, height)
+    let size = window.framebuffer_size()
+    let updated = env.clock.since(start).as_nanoseconds()
+    match target.begin(size.0, size.1)? {
+      Begin.Suspended => state.input(window, window.wait_events_timeout(Duration.milliseconds(100)), 0.0)
+      Begin.Recreate => break
+      Begin.Ready(slot, image) => {
+        let acquired = env.clock.since(start).as_nanoseconds()
+        renderer.record(
+          target.slots[slot].command,
+          surfaces[image],
+          mesh,
+          streams[slot],
+          state.items,
+          camera,
+          sunlight,
+          SKY
+        )?
+        let recorded = env.clock.since(start).as_nanoseconds()
+        let rebuild = target.finish()?
+        let presented = env.clock.since(start).as_nanoseconds()
+        if state.bench && state.frame >= 30 {
+          state.samples.add(updated, acquired, recorded, presented)
+        }
+        state.frame += 1
+        if rebuild {
+          break
+        }
+      }
+    }
+  }
+  return Ok(Unit)
+}
+
+fn windowed(env: Env, limit: Int, count: Int) -> Result[Unit, Failure] {
+  let glfw = Glfw.init().map_err(|error| Failure { message: "GLFW: {error}" })?
+  let window = glfw.create_window(WIDTH, HEIGHT, "Gull Point | right drag to look, click a block to pick").map_err(|error| Failure { message: "GLFW: {error}" })?
+  let gpu = open_display("Gull Point", glfw, window)?
+  let mesh = Mesh.cube(gpu.device)?
+  let items = if count > 0 {
+    field(count)
+  } else {
+    island()
+  }
+  var state = Sandbox {
+    fly: Fly.home(),
+    items: move items,
+    selected: None,
+    drag: None,
+    frame: 0,
+    last: env.clock.now(),
+    bench: count > 0,
+    samples: Samples.new()
+  }
+  var streams: List[Stream] = []
+  for _ in 0..FRAMES_IN_FLIGHT {
+    streams.push(Stream.new(gpu.device, state.items.len())?)
+  }
+  env.console.print("{gpu.device.physical_device().properties().name}, {state.items.len()} instances")
+  while !window.should_close() && (limit == 0 || state.frame < limit) {
+    let size = window.framebuffer_size()
+    // Finite runs request mailbox or immediate presentation to keep progressing
+    // when the compositor hides this window. Play uses vsync.
+    var target = match Target.new(gpu, size.0, size.1, limit > 0) {
+      Ok(screen) => move screen
+      Err(VulkanError.OutOfDate) => {
+        state.input(window, window.wait_events_timeout(Duration.milliseconds(100)), 0.0)
+        continue
+      }
+      Err(error) => return Err(Failure { message: "Swapchain: {error}" })
+    }
+    let width = target.swapchain.width()
+    let height = target.swapchain.height()
+    env.console.print("{width}x{height}")
+    let renderer = Renderer.new(gpu.device, target.swapchain.format(), VkImageLayout.PresentSrcKhr, 2048)?
+    var surfaces: List[Surface] = []
+    for i in 0..target.views.len() {
+      surfaces.push(Surface.new(gpu.device, renderer.pass, target.views[i].id(), width, height)?)
+    }
+    let result = run(env, window, limit, mut state, mut target, mesh, renderer, surfaces, streams)
+    gpu.device.wait_idle()?
+    result?
+  }
+  env.console.print("{state.frame} frames")
+  state.samples.report(env)
+  return Ok(Unit)
+}

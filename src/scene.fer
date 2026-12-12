@@ -1,0 +1,112 @@
+// Render a batch of opaque instances with one shadow-casting sun.
+use std.geom.{Mat4, Vec3, Vec4}
+
+/// A cached Vulkan clip transform. Both projections use a right-handed
+/// world with +Y up and take positive near and far distances.
+pub struct Camera {
+  pub clip: Mat4,
+}
+
+impl Camera {
+  /// Vertical field of view in radians and aspect ratio width / height.
+  pub fn perspective(eye: Vec3, aim: Vec3, fov: f64, aspect: f64, near: f64, far: f64) -> Option[Camera] {
+    if !(aspect > 0.0 && fov > 0.0 && fov < 3.141592653589793 && near > 0.0 && far > near) {
+      return None
+    }
+    let view = Mat4.look_at(eye, aim, Vec3.new(0.0, 1.0, 0.0))?
+    return Some(Camera { clip: Mat4.perspective(fov, aspect, near, far) * view })
+  }
+
+  /// A centered orthographic frustum, useful for a directional light.
+  pub fn orthographic(eye: Vec3, aim: Vec3, width: f64, height: f64, near: f64, far: f64) -> Option[Camera] {
+    if !(width > 0.0 && height > 0.0 && near > 0.0 && far > near) {
+      return None
+    }
+    let view = Mat4.look_at(eye, aim, Vec3.new(0.0, 1.0, 0.0))?
+    let x = width * 0.5
+    let y = height * 0.5
+    return Some(Camera { clip: Mat4.orthographic(-x, x, -y, y, near, far) * view })
+  }
+
+  /// Unproject normalized screen coordinates, top left (0,0), through the clip volume.
+  pub fn ray(self, u: f64, v: f64) -> Option[Ray] {
+    let inverse = self.clip.inverse()?
+    let front = inverse * Vec4.new(u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0, 1.0)
+    let back = inverse * Vec4.new(u * 2.0 - 1.0, v * 2.0 - 1.0, 1.0, 1.0)
+    if front.w == 0.0 || back.w == 0.0 {
+      return None
+    }
+    let origin = front.to_vec3() * (1.0 / front.w)
+    return Some(Ray { origin: origin, delta: back.to_vec3() * (1.0 / back.w) - origin })
+  }
+}
+
+/// A segment between the near and far planes.
+pub struct Ray {
+  pub origin: Vec3,
+  pub delta: Vec3,
+}
+
+impl Ray {
+  /// Intersect a transformed centered unit cube. Returns the segment
+  /// fraction, preserving order even under nonuniform scale.
+  pub fn cube(self, model: Mat4) -> Option[f64] {
+    let inverse = model.inverse()?
+    let start = inverse * self.origin.to_vec4(1.0)
+    let step = inverse * self.delta.to_vec4(0.0)
+    var lo = 0.0
+    var hi = 1.0
+    for (a, b) in [(start.x, step.x), (start.y, step.y), (start.z, step.z)] {
+      if b == 0.0 {
+        if a < -0.5 || a > 0.5 {
+          return None
+        }
+      } else {
+        let left = (-0.5 - a) / b
+        let right = (0.5 - a) / b
+        lo = lo.max(left.min(right))
+        hi = hi.min(left.max(right))
+        if lo > hi {
+          return None
+        }
+      }
+    }
+    return Some(lo)
+  }
+
+  /// Nearest visible unit cube. Ties keep the first instance.
+  pub fn pick(self, instances: List[Instance]) -> Option[Int] {
+    var nearest = 2.0
+    var hit: Option[Int] = None
+    for i in 0..instances.len() {
+      match self.cube(instances[i].model) {
+        Some(distance) if distance < nearest => {
+          nearest = distance
+          hit = Some(i)
+        }
+        _ => {
+        }
+      }
+    }
+    return hit
+  }
+}
+
+/// Linear RGB albedo, with optional self-illumination in multiples of albedo.
+pub struct Material {
+  pub albedo: Vec3,
+  pub emission: f64,
+}
+
+impl Material {
+  /// A diffuse surface without emission.
+  pub fn matte(albedo: Vec3) -> Material {
+    return Material { albedo: albedo, emission: 0.0 }
+  }
+}
+
+/// A nonsingular affine model matrix and an opaque material.
+pub struct Instance {
+  pub model: Mat4,
+  pub material: Material,
+}
