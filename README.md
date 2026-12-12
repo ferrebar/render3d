@@ -106,3 +106,13 @@ in microseconds, rounded down independently for each stage.
 | Wait and acquire | 7 / 10 / 12 | 11 / 20 / 28 |
 | Instance upload and recording | 66 / 74 / 78 | 559 / 918 / 938 |
 | Submit and present | 32 / 37 / 42 | 43 / 103 / 147 |
+
+## A shared color pass for game UI
+
+For a HUD, call `renderer.open_color_pass` with the same arguments as
+`renderer.record`. It finishes the shadow pass, opens the color pass and
+draws the mesh batch. After success, record the overlay into the same command
+buffer, then call `cmd.end_render_pass()` exactly once, including on overlay
+failure. The usual `renderer.record` closes the pass itself. Prepare any UI
+uploads and offscreen layers before opening the pass. The Chimes sample uses
+this path with the `ui_vk` painter and the game's own slot fences.
