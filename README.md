@@ -71,7 +71,8 @@ because FIFO may stall when a compositor hides a window.
 anvil fmt --check
 anvil check
 anvil test pkg.tests
-for f in shaders/*.vert shaders/*.frag; do glslc -O "$f" -o "$f.spv"; done
+for f in shaders/*.vert.slang; do slangc "$f" -target spirv -emit-spirv-directly -matrix-layout-column-major -O3 -entry main -stage vertex -o "${f%.slang}.spv" && spirv-val --target-env vulkan1.3 "${f%.slang}.spv"; done
+for f in shaders/*.frag.slang; do slangc "$f" -target spirv -emit-spirv-directly -matrix-layout-column-major -O3 -entry main -stage fragment -o "${f%.slang}.spv" && spirv-val --target-env vulkan1.3 "${f%.slang}.spv"; done
 cd examples/island
 anvil test pkg.tests
 ```
